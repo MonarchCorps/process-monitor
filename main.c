@@ -6,8 +6,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-void read_process(int pid);
-void list_processes(const char* path);
+typedef struct
+{
+    int pid;
+    long utime;
+    long stime;
+} ProcStat;
+
+void read_process(int pid, double cpu);
+void collect_pids(const char* path, int* pids, int* count);
+long read_total_cpu(void);
+long read_process_cpu(int pid);
 
 int main(void)
 {
@@ -19,13 +28,38 @@ int main(void)
         printf("%-8s %-20s %-8s %s\n", "PID", "NAME", "STATE", "MEM(KB)");
         printf("─────────────────────────────────────────────────────\n");
         fflush(stdout);
-        list_processes("/proc");
+
+        int pids[1024];
+        int count = 0;
+
+        // collect all PIDs
+        collect_pids("/proc", pids, &count);
+
+        // snapshot 1
+        long ticks1[1024];
+        for (int i = 0; i < count; i++)
+            ticks1[i] = read_process_cpu(pids[i]);
+        long total1 = read_total_cpu();
+
+        // sleep once
+        sleep(1);
+
+        // snapshot 2 + print
+        const long total2 = read_total_cpu();
+        for (int i = 0; i < count; i++)
+        {
+            const long ticks2 = read_process_cpu(pids[i]);
+            const long delta = ticks2 - ticks1[i];
+            const long total_delta = total2 - total1;
+            const double cpu = (total_delta > 0) ? (delta * 100.0 / total_delta) : 0.0;
+            read_process(pids[i], cpu); // pass cpu% in
+        }
+
         sleep(2);
     }
-    return 0;
 }
 
-void read_process(const int pid)
+void read_process(const int pid, double cpu)
 {
     char path[256];
     snprintf(path, sizeof(path), "/proc/%d/status", pid);
@@ -55,10 +89,10 @@ void read_process(const int pid)
     }
 
     fclose(f);
-    printf("%6d %-20s %s %ld KB\n", pid, name, state, vmrss);
+    printf("%6d %-20s %s %ld KB  %.1f%%\n", pid, name, state, vmrss, cpu);
 }
 
-void list_processes(const char* path)
+void collect_pids(const char* path, int* pids, int* count)
 {
     DIR* dir = opendir(path);
 
@@ -87,7 +121,48 @@ void list_processes(const char* path)
 
         if (endptr != entry->d_name && *endptr == '\0')
         {
-            read_process((int)value);
+            pids[(*count)++] = (int)value;
         }
     }
+}
+
+long read_total_cpu(void)
+{
+    FILE* f = fopen("/proc/stat", "r");
+    if (f == NULL) return 0;
+
+    long total = 0;
+    long val;
+
+    // skip the "cpu" word
+    fscanf(f, "%*s");
+
+    // read 10 numbers one at a time
+    for (int i = 0; i < 10; i++)
+    {
+        fscanf(f, "%ld", &val);
+        total += val;
+    }
+
+    fclose(f);
+    return total;
+}
+
+long read_process_cpu(const int pid)
+{
+    char path[256];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+
+    FILE* f = fopen(path, "r");
+    if (f == NULL) return 0;
+
+    char line[512];
+    fgets(line, sizeof(line), f);
+
+    unsigned long utime, stime;
+    sscanf(line, "%*d %*s %*c %*d %*d %*d %*d %*d %*lu %*lu %*lu %*lu %lu %lu",
+           &utime, &stime);
+
+    fclose(f);
+    return (long)(utime + stime);
 }
